@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>우측통행 거리 감지 시스템 (방향성 최종 완벽본)</title>
+    <style>
+        body { font-family: 'Malgun Gothic', sans-serif; background-color: #1a1a1a; color: #fff; text-align: center; margin: 0; padding: 20px; }
+        h1 { margin-bottom: 10px; }
+        .control-panel { background-color: #2a2a2a; padding: 12px; border-radius: 8px; display: inline-block; margin-bottom: 15px; }
+        .btn-box { display: flex; justify-content: center; gap: 10px; }
+        button { padding: 8px 16px; font-size: 14px; font-weight: bold; color: #fff; border: none; border-radius: 4px; cursor: pointer; }
+        #switch-btn { background-color: #007bff; }
+        #mirror-btn { background-color: #28a745; }
+        #fullscreen-btn { background-color: #e0a800; color: #000; }
+        .container { position: relative; display: inline-block; border: 4px solid #333; border-radius: 8px; overflow: hidden; background-color: #000; user-select: none; }
+        video { display: none; }
+        canvas { display: block; background-color: #000; cursor: pointer; }
+        
+        canvas:fullscreen { width: 100vw !important; height: 100vh !important; object-fit: contain; background-color: #000; }
+        canvas:-webkit-full-screen { width: 100vw !important; height: 100vh !important; object-fit: contain; background-color: #000; }
+
+        #alert-msg { font-size: 24px; font-weight: bold; color: #ff3333; margin-top: 20px; height: 30px; visibility: hidden; animation: blink 0.5s infinite; }
+        @keyframes blink { 0% { opacity: 1; } 50% { opacity: 0; } 100% { opacity: 1; } }
+    </style>
+</head>
+<body>
+
+    <h1>🚨 고속 우측통행 단속 시스템 (방향 전면 수정)</h1>
+    <p>상단의 ▼ 아이콘을 조절하세요. <strong>[좌측: 멀어질 때 경고]</strong> / <strong>[우측: 다가올 때 경고]</strong></p>
+
+    <div class="control-panel">
+        <div class="btn-box">
+            <button id="switch-btn">🔄 다른 카메라로 바꾸기</button>
+            <button id="mirror-btn">↔️ 좌우 반전: 켬</button>
+            <button id="fullscreen-btn">📺 전체화면 켜기</button>
+        </div>
+    </div>
+
+    <br>
+    <div class="container" id="video-container">
+        <video id="webcam" autoplay playsinline></video>
+        <canvas id="canvas" width="640" height="480"></canvas>
+    </div>
+
+    <div id="alert-msg">🚨 경고: 우측통행 진행방향 위반 감지! 🚨</div>
+
+    <script>
+        const video = document.getElementById('webcam');
+        const canvas = document.getElementById('canvas');
+        const ctx = canvas.getContext('2d');
+        const alertMsg = document.getElementById('alert-msg');
+        const switchBtn = document.getElementById('switch-btn');
+        const mirrorBtn = document.getElementById('mirror-btn');
+        const fullscreenBtn = document.getElementById('fullscreen-btn');
+
+        let currentStream = null;
+        let prevFrameData = null;
+        let audioCtx = null;
+        let isLoopRunning = false;
+        let isMirror = true; 
+        let boundaryRatio = 0.5; 
+        let isDragging = false; 
+        let currentFacingMode = "user"; 
+
+        let alertActiveUntil = 0; 
+
+        function updateBoundaryFromX(clientX) {
+            const rect = canvas.getBoundingClientRect();
+            const x = clientX - rect.left;
+            let ratio = x / rect.width;
+            if (ratio < 0.1) ratio = 0.1;
+            if (ratio > 0.9) ratio = 0.9;
+            boundaryRatio = ratio;
+        }
+
+        canvas.addEventListener('mousedown', (e) => {
+            const rect = canvas.getBoundingClientRect();
+            const mouseX = e.clientX - rect.left;
+            const mouseY = e.clientY - rect.top;
+            const currentBoundaryX = rect.width * boundaryRatio;
+            const handleRangeY = 40 * (rect.height / canvas.height); 
+            const handleRangeX = 30 * (rect.width / canvas.width);   
+
+            if (mouseY <= handleRangeY && Math.abs(mouseX - currentBoundaryX) <= handleRangeX) {
+                isDragging = true;
+            }
+        });
+
+        window.addEventListener('mousemove', (e) => { if (isDragging) updateBoundaryFromX(e.clientX); });
+        window.addEventListener('mouseup', () => { isDragging = false; });
+
+        fullscreenBtn.addEventListener('click', () => {
+            if (!document.fullscreenElement && !document.webkitFullscreenElement) {
+                if (canvas.requestFullscreen) canvas.requestFullscreen();
+                else if (canvas.webkitRequestFullscreen) canvas.webkitRequestFullscreen();
+            } else {
+                if (document.exitFullscreen) document.exitFullscreen();
+                else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+            }
+        });
+
+        const onFullscreenChange = () => {
+            if (document.fullscreenElement || document.webkitFullscreenElement) {
+                fullscreenBtn.textContent = "📺 전체화면 끄기";
+            } else {
+                fullscreenBtn.textContent = "📺 전체화면 켜기";
+            }
+        };
+        document.addEventListener('fullscreenchange', onFullscreenChange);
+        document.addEventListener('webkitfullscreenchange', onFullscreenChange);
+
+        function stopCurrentStream() {
+            if (currentStream) {
+                currentStream.getTracks().forEach(track => track.stop());
+                currentStream = null;
+            }
+            video.srcObject = null;
+        }
+
+        async function startVideoStream(facingMode) {
+            stopCurrentStream();
+            await new Promise(resolve => setTimeout(resolve, 200)); 
+            let constraints = { video: { facingMode: facingMode, width: { ideal: 640 }, height: { ideal: 480 } } };
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia(constraints);
+                currentStream = stream;
+                video.srcObject = stream;
+            } catch (err) {
+                try {
+                    const fallbackStream = await navigator.mediaDevices.getUserMedia({ video: true });
+                    currentStream = fallbackStream;
+                    video.srcObject = fallbackStream;
+                } catch(e) {
+                    console.error("카메라 접근 실패");
+                }
+            }
+        }
+
+        async function initCamera() {
+            try {
+                await startVideoStream(currentFacingMode);
+            } catch (err) {
+                alert("카메라 권한을 허용해 주세요.");
+            }
+        }
+
+        switchBtn.addEventListener('click', async () => {
+            currentFacingMode = (currentFacingMode === "user") ? "environment" : "user";
+            isMirror = (currentFacingMode === "user");
+            mirrorBtn.textContent = isMirror ? "↔️ 좌우 반전: 켬" : "↔️ 좌우 반전: 끔";
+            await startVideoStream(currentFacingMode);
+        });
+
+        mirrorBtn.addEventListener('click', () => {
+            isMirror = !isMirror;
+            mirrorBtn.textContent = isMirror ? "↔️ 좌우 반전: 켬" : "↔️ 좌우 반전: 끔";
+        });
+
+        let isAlertPlaying = false;
+        function playSirenSound() {
+            if (isAlertPlaying) return; 
+            isAlertPlaying = true;
+            if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+            const oscillator = audioCtx.createOscillator();
+            const gainNode = audioCtx.createGain();
+            oscillator.type = 'sine';
+            const now = audioCtx.currentTime;
+            oscillator.frequency.setValueAtTime(600, now); 
+            oscillator.frequency.linearRampToValueAtTime(900, now + 0.2); 
+            oscillator.frequency.linearRampToValueAtTime(600, now + 0.4); 
+            oscillator.frequency.linearRampToValueAtTime(900, now + 0.6); 
+            gainNode.gain.setValueAtTime(0.3, now);
+            gainNode.gain.exponentialRampToValueAtTime(0.01, now + 0.7); 
+            oscillator.connect(gainNode);
+            gainNode.connect(audioCtx.destination);
+            oscillator.start(now); oscillator.stop(now + 0.75);
+            setTimeout(() => { isAlertPlaying = false; }, 750);
+        }
+
+        function drawFrame() {
+            if (video.paused || video.ended || !video.srcObject) { requestAnimationFrame(drawFrame); return; }
+
+            // 화면을 뒤집어 렌더링
+            if (isMirror) { ctx.translate(canvas.width, 0); ctx.scale(-1, 1); }
+            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+            ctx.setTransform(1, 0, 0, 1, 0, 0);
+
+            const currentFrameData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+            const data = currentFrameData.data;
+            const currentBoundaryX = canvas.width * boundaryRatio; 
+
+            let leftWrongCount = 0;  
+            let rightWrongCount = 0; 
+
+            if (prevFrameData) {
+                for (let y = 8; y < canvas.height - 8; y += 4) {
+                    for (let x = 0; x < canvas.width; x += 4) {
+                        
+                        // 거울 모드일 때는 연산할 픽셀의 X좌표를 대칭으로 매칭해서 처리해야 인식이 정확해짐
+                        const evalX = isMirror ? (canvas.width - 1 - x) : x;
+                        const idx = (y * canvas.width + evalX) * 4;
+                        
+                        const rDiff = Math.abs(data[idx] - prevFrameData[idx]);
+                        const gDiff = Math.abs(data[idx+1] - prevFrameData[idx+1]);
+                        const bDiff = Math.abs(data[idx+2] - prevFrameData[idx+2]);
+                        
+                        if ((rDiff + gDiff + bDiff) / 3 > 32) {
+                            const idxUp = ((y - 4) * canvas.width + evalX) * 4;
+                            const idxDown = ((y + 4) * canvas.width + evalX) * 4;
+                            const matchUp = Math.abs(data[idx] - prevFrameData[idxUp]) < 25;
+                            const matchDown = Math.abs(data[idx] - prevFrameData[idxDown]) < 25;
+
+                            // 이제 화면에 보이는 그대로 왼쪽/오른쪽 영역을 판정함
+                            if (x < currentBoundaryX) {
+                                // 좌측 구역 역주행: 멀어지는 움직임 (이전 프레임이 아래[matchDown]에 있었음)
+                                if (matchDown && !matchUp) leftWrongCount++;
+                            } else {
+                                // 우측 구역 역주행: 다가오는 움직임 (이전 프레임이 위[matchUp]에 있었음)
+                                if (matchUp && !matchDown) rightWrongCount++;
+                            }
+                        }
+                    }
+                }
+            }
+
+            prevFrameData = data;
+
+            ctx.strokeStyle = '#00ff00'; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(currentBoundaryX, 0); ctx.lineTo(currentBoundaryX, canvas.height); ctx.stroke();
+            ctx.fillStyle = 'rgba(255, 0, 0, 0.12)'; ctx.fillRect(0, 0, currentBoundaryX, canvas.height); ctx.fillRect(currentBoundaryX, 0, canvas.width - currentBoundaryX, canvas.height);
+
+            ctx.fillStyle = '#ff3333'; ctx.font = 'bold 14px Arial';
+            ctx.fillText('🔺 멀어지면 역주행 경고', 15, 45);
+            ctx.fillText('🔻 다가오면 역주행 경고', currentBoundaryX + 15, 45);
+
+            ctx.fillStyle = '#00ff00'; ctx.beginPath(); ctx.moveTo(currentBoundaryX - 12, 0); ctx.lineTo(currentBoundaryX + 12, 0); ctx.lineTo(currentBoundaryX, 20); ctx.closePath(); ctx.fill();
+            ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1.5; ctx.stroke();
+
+            const leftThreshold = 25 * (currentBoundaryX / 320);
+            const rightThreshold = 25 * ((canvas.width - currentBoundaryX) / 320);
+
+            const currentTime = Date.now();
+
+            if (leftWrongCount > leftThreshold || rightWrongCount > rightThreshold) {
+                alertActiveUntil = currentTime + 600; 
+            }
+
+            if (currentTime < alertActiveUntil) {
+                alertMsg.style.visibility = 'visible'; playSirenSound(); 
+                ctx.strokeStyle = '#ff3333'; ctx.lineWidth = 15; ctx.strokeRect(0, 0, canvas.width, canvas.height);
+            } else {
+                alertMsg.style.visibility = 'hidden';
+            }
+            requestAnimationFrame(drawFrame);
+        }
+
+        video.addEventListener('play', () => { if (!isLoopRunning) { isLoopRunning = true; requestAnimationFrame(drawFrame); } });
+        window.addEventListener('DOMContentLoaded', initCamera);
+    </script>
+</body>
+</html>
